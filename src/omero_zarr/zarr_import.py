@@ -106,9 +106,14 @@ def get_s3_open_args(uri: str) -> Tuple[str, Dict[str, Any]]:
 
 def get_uri_name(uri: str) -> str:
     """
-    Get the last path segment of the uri, ignoring any query parameters
+    Get the name from the uri path to determine the image or plate name.
+    Everything from the last segment ending with ".zarr" (e.g. "Pos20.ome.zarr/0"),
+    otherwise the last segment. Query parameters are ignored.
     """
-    return urlsplit(uri).path.rstrip("/").split("/")[-1]
+    # trailing "/" so that ".zarr/" matches ".zarr" at the end of the path too
+    path = urlsplit(uri).path.rstrip("/") + "/"
+    head, ext, tail = path.rpartition(".zarr/")
+    return (head.split("/")[-1] + ext + tail).rstrip("/")
 
 
 def load_attrs(store: zarr.storage.StoreLike, path: Optional[str] = None) -> dict:
