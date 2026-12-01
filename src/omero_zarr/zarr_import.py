@@ -690,6 +690,8 @@ def import_zarr(
 
         if endpoint:
             storage_options["client_kwargs"] = {"endpoint_url": endpoint}
+        if profile:
+            storage_options["profile"] = profile
 
         if len(storage_options) > 0:
             args["storage_options"] = storage_options
