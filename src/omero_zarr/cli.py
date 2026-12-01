@@ -350,6 +350,9 @@ class ZarrControl(BaseControl):
         import_cmd.add_argument(
             "--endpoint", type=str, help="Enter the URL endpoint if applicable"
         )
+        import_cmd.add_argument(
+            "--profile", type=str, help="The AWS profile to use for S3 authentication"
+        )
         import_cmd.add_argument("--name", type=str, help="The name of the image/plate")
         import_cmd.add_argument(
             "--nosignrequest", action="store_true", help="Indicate to sign anonymously"
@@ -436,6 +439,7 @@ class ZarrControl(BaseControl):
             uri=args.uri,
             endpoint=args.endpoint,
             nosignrequest=args.nosignrequest,
+            profile=args.profile,
             parseuri=args.parseuri,
             name=args.name,
             target=args.target,
