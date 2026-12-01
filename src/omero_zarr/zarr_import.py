@@ -672,8 +672,11 @@ def import_zarr(
     kwargs["uri"] = uri
 
     endpoint = kwargs.get("endpoint")
+    profile = kwargs.get("profile")
     if endpoint is not None:
         endpoint = str(endpoint)
+    if profile is not None:
+        profile = str(profile)
     nosignrequest = kwargs.get("nosignrequest", False)
     validate_endpoint(endpoint)
     store = None
