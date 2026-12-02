@@ -583,23 +583,13 @@ def set_external_info(
     setattr(extinfo, "entityId", rlong(3))
     setattr(extinfo, "entityType", rstring("com.glencoesoftware.ngff:multiscales"))
 
-    parsed_uri = urlsplit(kwargs.get("uri", ""))
-    scheme = parsed_uri.scheme
-    query = parsed_uri.query
-
     # image_path follows the .zarr path directly, query parameters at the end
+    parsed_uri = urlsplit(kwargs.get("uri", ""))
     path = parsed_uri.path.rstrip("/")
     if image_path is not None:
         path = path + "/" + image_path
     # omero-zarr-pixel-buffer s3 - need to remove potential trailing slash
-    path = path.rstrip("/")
-
-    if kwargs.get("parseuri", False) and scheme in ("http", "https"):
-        # http(s)://<endpoint>/<bucket>/<key> -> s3://<endpoint>/<bucket>/<key>
-        scheme = "s3"
-        query = "&".join(filter(None, [query, "anonymous=true"]))
-
-    uri = urlunsplit((scheme, parsed_uri.netloc, path, query, ""))
+    uri = urlunsplit(parsed_uri._replace(path=path.rstrip("/")))
 
     setattr(extinfo, "lsid", rstring(uri))
     print("lsid:", uri)

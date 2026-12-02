@@ -357,17 +357,6 @@ class ZarrControl(BaseControl):
         )
         import_cmd.add_argument("--name", type=str, help="The name of the image/plate")
         import_cmd.add_argument(
-            "--parseuri",
-            action="store_true",
-            help=(
-                "Convert an http(s) URI to "
-                "s3://<endpoint>/<bucket>/<key>?anonymous=true "
-                "for the external info, needed for omero-zarr-pixel-buffer "
-                "versions < 0.7 which didn't support http "
-                "(default: Just use the URI as-is)"
-            ),
-        )
-        import_cmd.add_argument(
             "--target",
             type=str,
             help=(
@@ -437,7 +426,6 @@ class ZarrControl(BaseControl):
         import_zarr(
             self.gateway,
             uri=args.uri,
-            parseuri=args.parseuri,
             name=args.name,
             target=args.target,
             target_by_name=args.target_by_name,
