@@ -346,24 +346,16 @@ class ZarrControl(BaseControl):
         import_cmd = sub.add_parser("import", help=IMPORT_HELP)
         import_cmd.set_defaults(func=self.import_cmd)
 
-        import_cmd.add_argument("uri")
         import_cmd.add_argument(
-            "--endpoint", type=str, help="Enter the URL endpoint if applicable"
-        )
-        import_cmd.add_argument("--name", type=str, help="The name of the image/plate")
-        import_cmd.add_argument(
-            "--nosignrequest", action="store_true", help="Indicate to sign anonymously"
-        )
-        import_cmd.add_argument(
-            "--parseuri",
-            action="store_true",
+            "uri",
             help=(
-                "Try to parse the URI to extract endpoint, bucket and path "
-                "in order to create a S3 URI (e.g. from an HTTP URI), needed for "
-                "omero-zarr-pixel-buffer versions < 0.7 which didn't support http "
-                "(default: Just use the URI as-is)"
+                "Local path, http(s) URI or S3 URI. S3 URIs have the form "
+                "s3://<endpoint>/<bucket>/<key>.zarr with optional "
+                "'?profile=<name>' (AWS profile) or '?anonymous=true' "
+                "(unsigned requests)"
             ),
         )
+        import_cmd.add_argument("--name", type=str, help="The name of the image/plate")
         import_cmd.add_argument(
             "--target",
             type=str,
@@ -434,9 +426,6 @@ class ZarrControl(BaseControl):
         import_zarr(
             self.gateway,
             uri=args.uri,
-            endpoint=args.endpoint,
-            nosignrequest=args.nosignrequest,
-            parseuri=args.parseuri,
             name=args.name,
             target=args.target,
             target_by_name=args.target_by_name,
