@@ -152,16 +152,38 @@ def set_pixel_size(pixels: PixelsWrapper, scale: dict, units: dict) -> None:
         pixels.setPhysicalSizeZ(create_length(scale["z"], units.get("z")))
 
 
+def apply_image_metadata(
+    conn: BlitzGateway,
+    image: ImageWrapper,
+    img_ms: OMEZarrMultiscale,
+    kwargs: dict,
+    image_path: Optional[str] = None,
+    families: Optional[list] = None,
+    models: Optional[list] = None,
+) -> None:
+    """
+    Apply rendering settings, pixel size and external info from an
+    OMEZarrMultiscale onto an already-existing OMERO Image.
+    """
+    img = img_ms.images[0]
+    rnd_def = set_rendering_settings(
+        conn, image.id, img_ms, img.data.dtype.name, families, models
+    )
+    if rnd_def is not None:
+        conn.getUpdateService().saveAndReturnObject(rnd_def)
+    set_pixel_size(image.getPrimaryPixels(), img.scale, img.axes_units or {})
+    set_external_info(image._obj, kwargs, image_path)
+
+
 def create_image(
     conn: BlitzGateway,
     store: zarr.storage.StoreLike,
-    image_attrs: dict,
     object_name: str,
     families: list,
     models: list,
     kwargs: dict,
     image_path: Optional[str] = None,
-) -> tuple:
+) -> omero.model.ImageI:
     """
     Create an Image/Pixels object
     """
@@ -212,24 +234,10 @@ def create_image(
     )
     iid = iid.getValue()
 
-    rnd_def = None
     image = conn.getObject("Image", iid)
-    # Set rendering settings and channel names if omero_attrs is provided
-    rnd_def = set_rendering_settings(
-        conn, iid, img_ms, array.dtype.name, families, models
-    )
+    apply_image_metadata(conn, image, img_ms, kwargs, image_path, families, models)
 
-    img_obj = image._obj
-
-    set_pixel_size(
-        pixels=image.getPrimaryPixels(),
-        scale=img_ms.images[0].scale,
-        units=img_ms.images[0].axes_units or {}
-    )
-
-    set_external_info(img_obj, kwargs, image_path)
-
-    return img_obj, rnd_def
+    return image._obj
 
 
 def hex_to_rgba(hex_color: str) -> list:
@@ -404,10 +412,9 @@ def import_image(
         image_name = get_uri_name(kwargs.get("uri", ""))
         if image_path is not None:
             image_name = f"{image_name} [{image_path}]"
-    image, rnd_def = create_image(
+    image = create_image(
         conn,
         store,
-        img_attrs,
         image_name,
         families,
         models,
@@ -415,8 +422,6 @@ def import_image(
         image_path=image_path,
     )
     update_service.saveAndReturnObject(image)
-    if rnd_def is not None:
-        update_service.saveAndReturnObject(rnd_def)
 
     print("Created Image", image.id.val)
     return image
@@ -502,7 +507,6 @@ def import_plate(
     well_count = len(plate_attrs["wells"])
     for well_index, well_attrs in enumerate(plate_attrs["wells"]):
         images_to_save = []
-        rnd_defs = []
         # read metadata
         row_index = well_attrs["rowIndex"]
         column_index = well_attrs["columnIndex"]
@@ -527,13 +531,11 @@ def import_plate(
             img_attrs = load_attrs(store, image_path)
             image_name = img_attrs.get("name", f"{well_path}/{sample_attrs['path']}")
 
-            image, rnd_def = create_image(
-                conn, store, img_attrs, image_name, families, models, kwargs, image_path
+            image = create_image(
+                conn, store, image_name, families, models, kwargs, image_path
             )
 
             images_to_save.append(image)
-            if rnd_def is not None:
-                rnd_defs.append(rnd_def)
             # Link well sample and plate acquisition
             ws = omero.model.WellSampleI()
             if "acquisition" in sample_attrs:
@@ -548,8 +550,6 @@ def import_plate(
         # Save each Well and Images as we go...
         update_service.saveObject(well)
         update_service.saveAndReturnArray(images_to_save)
-        if len(rnd_defs) > 0:
-            update_service.saveAndReturnIds(rnd_defs)
 
     print("Plate created with id:", plate.id.val)
     return plate
@@ -680,18 +680,12 @@ def import_zarr(
                     # NB: order of pixels MUST match the series 0, 1, 2...
                     image = conn.getObject("Image", p.image.id.val)
                     image_path = str(series)
+                    
+                    # Open the Zarr group corresponding to the current image series
                     group = zarr.open_group(store=store, mode="r", path=image_path)
-                    img_ms = OMEZarrMultiscale.from_ome_zarr(group)
-                    img = img_ms.images[0]
-                    # pixels_type is only used if we have *incomplete* `omero` metadata
-                    rnd_def = set_rendering_settings(
-                        conn, image.id, img_ms, img.data.dtype.name
-                    )
-                    if rnd_def is not None:
-                        conn.getUpdateService().saveAndReturnObject(rnd_def)
+                    img_ms =  OMEZarrMultiscale.from_ome_zarr(group)
 
-                    set_pixel_size(image.getPrimaryPixels(), img.scale, img.axes_units or {})
-                    set_external_info(image._obj, kwargs, image_path=image_path)
+                    apply_image_metadata(conn, image, img_ms, kwargs, image_path)
                     # default name is METADATA.ome.xml [series], based on clientPath?
                     new_name = image.name.replace("METADATA.ome.xml", zarr_name)
                     print("Imported Image:", image.id)
