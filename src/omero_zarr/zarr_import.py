@@ -21,6 +21,7 @@
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
+from ome_zarr import OMEZarrMultiscale
 import omero
 import zarr
 from numpy import finfo, iinfo
@@ -39,7 +40,7 @@ from omero.model.enums import (
     UnitsLength,
 )
 from omero.rtypes import rbool, rdouble, rint, rlong, rstring, rtime
-from zarr.api.synchronous import open_array, open_group
+from zarr.api.synchronous import open_group
 
 # TODO: support Zarr v3 - imports for get_omexml_bytes()
 from zarr.core.buffer import default_buffer_prototype
@@ -127,44 +128,6 @@ def load_attrs(store: zarr.storage.StoreLike, path: Optional[str] = None) -> dic
     return attrs
 
 
-def parse_image_metadata(
-    store: zarr.storage.StoreLike, img_attrs: dict, image_path: Optional[str] = None
-) -> tuple:
-    """
-    Parse the image metadata
-    """
-    multiscale_attrs = img_attrs["multiscales"][0]
-    array_path = multiscale_attrs["datasets"][0]["path"]
-    if image_path is not None:
-        array_path = image_path.rstrip("/") + "/" + array_path
-    # load .zarray from path to know the dimension
-    array_data = open_array(store=store, mode="r", path=array_path)
-    sizes = {}
-    shape = array_data.shape
-    axes = multiscale_attrs.get("axes")
-    # Need to check the older version
-    if axes:
-        for axis, size in zip(axes, shape):
-            if isinstance(axis, str):
-                sizes[axis] = size  # v0.3
-            else:
-                sizes[axis["name"]] = size
-
-    scale = {}
-    units = {}
-    transforms = multiscale_attrs["datasets"][0]["coordinateTransformations"]
-    for transform in transforms:
-        if transform["type"] == "scale":
-            for axis, value in zip(axes, transform["scale"]):
-                if axis["name"] in "xyz":
-                    scale[axis["name"]] = value
-                    units[axis["name"]] = axis.get("unit", "")
-            break
-
-    pixels_type = array_data.dtype.name
-    return sizes, pixels_type, scale, units
-
-
 def get_unit_length(value: str) -> Optional[UnitsLength]:
     for unit in UL:
         if unit.name.lower() == value:
@@ -202,8 +165,6 @@ def create_image(
     """
     Create an Image/Pixels object
     """
-    from ome_zarr.classes import OMEZarrMultiscale
-
     group = zarr.open_group(store=store, mode="r", path=image_path)
     img_ms = OMEZarrMultiscale.from_ome_zarr(group)
     array = img_ms.images[0].data
@@ -255,7 +216,7 @@ def create_image(
     image = conn.getObject("Image", iid)
     # Set rendering settings and channel names if omero_attrs is provided
     rnd_def = set_rendering_settings(
-        conn, image, image_attrs, array.dtype.name, families, models
+        conn, iid, img_ms, array.dtype.name, families, models
     )
 
     img_obj = image._obj
@@ -303,8 +264,8 @@ def set_channel_names(conn: BlitzGateway, iid: int, omero_attrs: dict) -> None:
 
 def set_rendering_settings(
     conn: BlitzGateway,
-    image: ImageWrapper,
-    image_attrs: dict,
+    iid: int,
+    img_ms: OMEZarrMultiscale,
     pixels_type: str,
     families: Optional[list] = None,
     models: Optional[list] = None,
@@ -312,16 +273,19 @@ def set_rendering_settings(
     """
     Extract the rendering settings and the channels information
     """
-    omero_info = image_attrs.get("omero", None)
-    if omero_info is None:
+    if hasattr(img_ms, "omero") and img_ms.omero is not None:
+        omero_info = img_ms.omero.model_dump()
+    else:
         return None
-    set_channel_names(conn, image.id, omero_info)
+
+    set_channel_names(conn, iid, omero_info)
 
     if families is None:
         families = load_families(conn)
     if models is None:
         models = load_models(conn)
 
+    image = conn.getObject("Image", iid)
     pixels_id = image.getPrimaryPixels().getId()
 
     if omero_info is None:
@@ -716,18 +680,17 @@ def import_zarr(
                     # NB: order of pixels MUST match the series 0, 1, 2...
                     image = conn.getObject("Image", p.image.id.val)
                     image_path = str(series)
-                    image_attrs = load_attrs(store, image_path)
+                    group = zarr.open_group(store=store, mode="r", path=image_path)
+                    img_ms = OMEZarrMultiscale.from_ome_zarr(group)
+                    img = img_ms.images[0]
                     # pixels_type is only used if we have *incomplete* `omero` metadata
-                    sizes, pixels_type, scale, units = parse_image_metadata(
-                        store, image_attrs, image_path
-                    )
                     rnd_def = set_rendering_settings(
-                        conn, image, image_attrs, pixels_type
+                        conn, image.id, img_ms, img.data.dtype.name
                     )
                     if rnd_def is not None:
                         conn.getUpdateService().saveAndReturnObject(rnd_def)
 
-                    set_pixel_size(image.getPrimaryPixels(), scale, units)
+                    set_pixel_size(image.getPrimaryPixels(), img.scale, img.axes_units or {})
                     set_external_info(image._obj, kwargs, image_path=image_path)
                     # default name is METADATA.ome.xml [series], based on clientPath?
                     new_name = image.name.replace("METADATA.ome.xml", zarr_name)
