@@ -126,20 +126,19 @@ def parse_image_metadata(
             else:
                 sizes[axis["name"]] = size
 
-    pixel_size = {}
+    scale = {}
+    units = {}
     transforms = multiscale_attrs["datasets"][0]["coordinateTransformations"]
     for transform in transforms:
         if transform["type"] == "scale":
-            scale = transform["scale"]
-            pixel_size = {
-                axis["name"]: (pixel_size, axis.get("unit", ""))
-                for axis, pixel_size in zip(axes, scale)
-                if axis["name"] in "xyz"
-            }
+            for axis, value in zip(axes, transform["scale"]):
+                if axis["name"] in "xyz":
+                    scale[axis["name"]] = value
+                    units[axis["name"]] = axis.get("unit", "")
             break
 
     pixels_type = array_data.dtype.name
-    return sizes, pixels_type, pixel_size
+    return sizes, pixels_type, scale, units
 
 
 def get_unit_length(value: str) -> Optional[UnitsLength]:
@@ -149,25 +148,21 @@ def get_unit_length(value: str) -> Optional[UnitsLength]:
     return None
 
 
-def create_length(value_unit: list) -> omero.model.LengthI:
-    if len(value_unit) > 1 and value_unit[1]:
-        try:
-            unit = get_unit_length(value_unit[1])
-            if unit is None:
-                return LengthI(value_unit[0], UnitsLength.PIXEL)
-            return LengthI(value_unit[0], unit)
-        except TypeError:
-            pass
-    return LengthI(value_unit[0], UnitsLength.PIXEL)
+def create_length(value: float, unit: Optional[str] = None) -> omero.model.LengthI:
+    if unit:
+        parsed = get_unit_length(unit)
+        if parsed is not None:
+            return LengthI(value, parsed)
+    return LengthI(value, UnitsLength.PIXEL)
 
 
-def set_pixel_size(pixels: PixelsWrapper, pixel_size: dict) -> None:
-    if "x" in pixel_size:
-        pixels.setPhysicalSizeX(create_length(pixel_size["x"]))
-    if "y" in pixel_size:
-        pixels.setPhysicalSizeY(create_length(pixel_size["y"]))
-    if "z" in pixel_size:
-        pixels.setPhysicalSizeZ(create_length(pixel_size["z"]))
+def set_pixel_size(pixels: PixelsWrapper, scale: dict, units: dict) -> None:
+    if "x" in scale:
+        pixels.setPhysicalSizeX(create_length(scale["x"], units.get("x")))
+    if "y" in scale:
+        pixels.setPhysicalSizeY(create_length(scale["y"], units.get("y")))
+    if "z" in scale:
+        pixels.setPhysicalSizeZ(create_length(scale["z"], units.get("z")))
 
 
 def create_image(
@@ -183,26 +178,48 @@ def create_image(
     """
     Create an Image/Pixels object
     """
+    from ome_zarr.classes import OMEZarrMultiscale
+
+    group = zarr.open_group(store=store, mode="r", path=image_path)
+    img_ms = OMEZarrMultiscale.from_ome_zarr(group)
+    array = img_ms.images[0].data
+
+    omero_axes_types = ["time", "space", "channel"]
+
+    size_t: int = 1
+    size_c: int = 1
+    size_z: int = 1
+    size_y: int = 1
+    size_x: int = 1
+
+    for idx, ax in enumerate(img_ms.images[0].axes):
+        ax_type = img_ms.images[0].axes_types[ax]
+        ax_name = img_ms.images[0].axes[idx]
+        if ax_type not in omero_axes_types:
+            raise ValueError(f"Unexpected axis type: {ax_type}")
+        if ax_type == "time":
+            size_t = int(array.shape[idx])
+        if ax_type == "channel":
+            size_c = int(array.shape[idx])
+        if ax_type == "space":
+            if ax_name == "x":
+                size_x = int(array.shape[idx])
+            if ax_name == "y":
+                size_y = int(array.shape[idx])
+            if ax_name == "z":
+                size_z = int(array.shape[idx])
+
     query_service = conn.getQueryService()
     pixels_service = conn.getPixelsService()
-    sizes, pixels_type, pixel_size = parse_image_metadata(
-        store, image_attrs, image_path
-    )
-    size_t = sizes.get("t", 1)
-    size_z = sizes.get("z", 1)
-    size_x = sizes.get("x", 1)
-    size_y = sizes.get("y", 1)
-
-    channels = list(range(sizes.get("c", 1)))
     omero_pixels_type = query_service.findByQuery(
-        "from PixelsType as p where p.value='%s'" % PIXELS_TYPE[pixels_type], None
+        "from PixelsType as p where p.value='%s'" % PIXELS_TYPE[array.dtype.name], None
     )
     iid = pixels_service.createImage(
         size_x,
         size_y,
         size_z,
         size_t,
-        channels,
+        list(range(size_c)),
         omero_pixels_type,
         object_name,
         "",
@@ -214,12 +231,16 @@ def create_image(
     image = conn.getObject("Image", iid)
     # Set rendering settings and channel names if omero_attrs is provided
     rnd_def = set_rendering_settings(
-        conn, image, image_attrs, pixels_type, families, models
+        conn, image, image_attrs, array.dtype.name, families, models
     )
 
     img_obj = image._obj
 
-    set_pixel_size(image.getPrimaryPixels(), pixel_size)
+    set_pixel_size(
+        pixels=image.getPrimaryPixels(),
+        scale=img_ms.images[0].scale,
+        units=img_ms.images[0].axes_units or {}
+    )
 
     set_external_info(img_obj, kwargs, image_path)
 
@@ -717,7 +738,7 @@ def import_zarr(
                     image_path = str(series)
                     image_attrs = load_attrs(store, image_path)
                     # pixels_type is only used if we have *incomplete* `omero` metadata
-                    sizes, pixels_type, pixel_size = parse_image_metadata(
+                    sizes, pixels_type, scale, units = parse_image_metadata(
                         store, image_attrs, image_path
                     )
                     rnd_def = set_rendering_settings(
@@ -726,7 +747,7 @@ def import_zarr(
                     if rnd_def is not None:
                         conn.getUpdateService().saveAndReturnObject(rnd_def)
 
-                    set_pixel_size(image.getPrimaryPixels(), pixel_size)
+                    set_pixel_size(image.getPrimaryPixels(), scale, units)
                     set_external_info(image._obj, kwargs, image_path=image_path)
                     # default name is METADATA.ome.xml [series], based on clientPath?
                     new_name = image.name.replace("METADATA.ome.xml", zarr_name)
