@@ -186,7 +186,7 @@ def parse_image_metadata(
     if ZARR_FORMAT == 2:
         # open_array() also reads .zattrs for the array's attributes. On S3
         # stores without ListBucket permission, a missing .zattrs is answered
-        # with 403 instead of 404 and open_array() fails; 
+        # with 403 instead of 404 and open_array() fails;
         # request .zarray directly instead.
         rsp = store.get(f"{array_path}/.zarray", prototype=default_buffer_prototype())
         result = sync(rsp)
