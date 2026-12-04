@@ -18,6 +18,7 @@
 # with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
@@ -656,12 +657,52 @@ def link_to_target(
         print("Linked to Dataset", target.getId())
 
 
+def apply_deprecated_uri_args(uri: str, kwargs: dict) -> str:
+    """
+    Deprecated, will be removed: rewrite the uri with the endpoint,
+    nosignrequest and parseuri arguments. endpoint is put in front of the
+    bucket of a s3://<bucket>/<key> uri (or replaces the host of a http(s)
+    uri), parseuri replaces http(s):// with s3:// and nosignrequest adds
+    anonymous=true
+    """
+    endpoint = kwargs.get("endpoint")
+    nosignrequest = kwargs.get("nosignrequest", False)
+    parseuri = kwargs.get("parseuri", False)
+    if not (endpoint or nosignrequest or parseuri):
+        return uri
+    warnings.warn(
+        "endpoint, nosignrequest and parseuri are deprecated and will be removed. "
+        "Use a s3://<endpoint>/<bucket>/<key>?anonymous=true uri instead.",
+        FutureWarning,
+        stacklevel=3,
+    )
+    parsed_uri = urlsplit(uri)
+    if endpoint:
+        endpoint = str(endpoint)
+        if "//" not in endpoint:
+            endpoint = "//" + endpoint
+        netloc = urlsplit(endpoint).netloc
+        if parsed_uri.scheme == "s3":
+            # s3://<bucket>/<key> -> s3://<endpoint>/<bucket>/<key>
+            path = "/" + parsed_uri.netloc + parsed_uri.path
+            parsed_uri = parsed_uri._replace(netloc=netloc, path=path)
+        else:
+            parsed_uri = parsed_uri._replace(netloc=netloc)
+    if parseuri and parsed_uri.scheme in ("http", "https"):
+        parsed_uri = parsed_uri._replace(scheme="s3")
+    if nosignrequest and "anonymous=true" not in parsed_uri.query:
+        query = "&".join(filter(None, [parsed_uri.query, "anonymous=true"]))
+        parsed_uri = parsed_uri._replace(query=query)
+    return urlunsplit(parsed_uri)
+
+
 def import_zarr(
     conn: BlitzGateway, uri: str, **kwargs: Any
 ) -> List[Union[omero.model.PlateI, omero.model.ImageI]]:
     # All connection params are in kwargs so they can be easily
     # passed through to e.g. set_external_info
     kwargs = kwargs.copy()  # avoid modifying caller's dict
+    uri = apply_deprecated_uri_args(uri, kwargs)
     kwargs["uri"] = uri
 
     store = None
