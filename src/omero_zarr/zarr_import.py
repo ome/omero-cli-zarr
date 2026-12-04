@@ -18,13 +18,14 @@
 # with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+import json
 import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import omero
 import zarr
-from numpy import finfo, iinfo
+from numpy import dtype, finfo, iinfo
 from omero.gateway import BlitzGateway, ImageWrapper, PixelsWrapper
 from omero.model import ExternalInfoI, LengthI
 from omero.model.enums import (
@@ -66,6 +67,10 @@ PIXELS_TYPE = {
 }
 
 UL = sorted(UnitsLength._enumerators.values())
+
+# zarr format (2 or 3) of the zarr being imported, set by determine_zarr_format()
+# and used for all open_group / open_array calls. None: auto-detect
+ZARR_FORMAT: Optional[int] = None
 
 
 def get_omexml_bytes(store: zarr.storage.StoreLike) -> Optional[bytes]:
@@ -117,11 +122,51 @@ def get_uri_name(uri: str) -> str:
     return (head.split("/")[-1] + ext + tail).rstrip("/")
 
 
+def determine_zarr_format(store: zarr.storage.StoreLike, **kwargs: Any) -> None:
+    """
+    Determine the zarr format of the root group, trying zarr_format 3, then 2,
+    and store it in ZARR_FORMAT (None if it can't be determined).
+    An explicit format only requests the metadata keys of that format, unlike
+    the auto-detection, which fails on S3 stores without ListBucket permission.
+    """
+    global ZARR_FORMAT
+    ZARR_FORMAT = None
+    for zarr_format in (3, 2):
+        try:
+            open_group(
+                store=store,
+                mode="r",
+                zarr_format=zarr_format,
+                use_consolidated=False,
+                **kwargs,
+            )
+            ZARR_FORMAT = zarr_format
+            break
+        except (OSError, GroupNotFoundError):
+            pass
+    print("Zarr format:", ZARR_FORMAT or "unknown")
+
+
+def zarr_format_args(group: bool = True) -> Dict[str, Any]:
+    """
+    open_group / open_array arguments for the determined ZARR_FORMAT.
+    For groups use_consolidated=False: a v2 group open would also
+    request .zmetadata, which is answered with 403 instead of 404 on S3
+    stores without ListBucket permission.
+    """
+    if ZARR_FORMAT is None:
+        return {}
+    args: Dict[str, Any] = {"zarr_format": ZARR_FORMAT}
+    if group:
+        args["use_consolidated"] = False
+    return args
+
+
 def load_attrs(store: zarr.storage.StoreLike, path: Optional[str] = None) -> dict:
     """
     Load the attrs from the root group or path subgroup
     """
-    root = open_group(store=store, mode="r", path=path)
+    root = open_group(store=store, mode="r", path=path, **zarr_format_args())
     attrs = root.attrs.asdict()
     if "ome" in attrs:
         attrs = attrs["ome"]
@@ -138,10 +183,29 @@ def parse_image_metadata(
     array_path = multiscale_attrs["datasets"][0]["path"]
     if image_path is not None:
         array_path = image_path.rstrip("/") + "/" + array_path
-    # load .zarray from path to know the dimension
-    array_data = open_array(store=store, mode="r", path=array_path)
+    if ZARR_FORMAT == 2:
+        # open_array() also reads .zattrs for the array's attributes. On S3
+        # stores without ListBucket permission, a missing .zattrs is answered
+        # with 403 instead of 404 and open_array() fails; 
+        # request .zarray directly instead.
+        rsp = store.get(f"{array_path}/.zarray", prototype=default_buffer_prototype())
+        result = sync(rsp)
+        if result is None:
+            raise ArrayNotFoundError(store, array_path)
+        zarray = json.loads(result.to_bytes())
+        shape = tuple(zarray["shape"])
+        pixels_type = dtype(zarray["dtype"]).name
+    else:
+        array_data = open_array(
+            store=store,
+            mode="r",
+            path=array_path,
+            **zarr_format_args(group=False),
+        )
+        shape = array_data.shape
+        pixels_type = array_data.dtype.name
+
     sizes = {}
-    shape = array_data.shape
     axes = multiscale_attrs.get("axes")
     # Need to check the older version
     if axes:
@@ -163,7 +227,6 @@ def parse_image_metadata(
             }
             break
 
-    pixels_type = array_data.dtype.name
     return sizes, pixels_type, pixel_size
 
 
@@ -710,9 +773,16 @@ def import_zarr(
     # Let zarr create the store based on the uri
     if urlsplit(uri).scheme == "s3":
         s3_uri, storage_options = get_s3_open_args(uri)
-        root_group = open_group(s3_uri, mode="r", storage_options=storage_options)
+        determine_zarr_format(s3_uri, storage_options=storage_options)
+        root_group = open_group(
+            s3_uri,
+            mode="r",
+            storage_options=storage_options,
+            **zarr_format_args(),
+        )
     else:
-        root_group = open_group(uri, mode="r")
+        determine_zarr_format(uri)
+        root_group = open_group(uri, mode="r", **zarr_format_args())
     store = root_group.store
 
     zattrs = load_attrs(store)
@@ -766,7 +836,8 @@ def import_zarr(
                             conn, store, kwargs, None, image_path=str(series)
                         )
                         objs.append(obj)
-                    except (ArrayNotFoundError, GroupNotFoundError):
+                    except (ArrayNotFoundError, GroupNotFoundError, PermissionError):
+                        # PermissionError: on S3 stores without ListBucket
                         # FIXME: FileNotFoundError (zarr v3) or
                         # zarr.errors.PathNotFoundError (zarr v2)
                         series_exists = False
