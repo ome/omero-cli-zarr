@@ -46,8 +46,10 @@ SAMPLES: Dict[str, Dict[str, Any]] = {
         "url": "https://livingobjects.ebi.ac.uk/idr/zarr/v0.4/idr0101A/13457227.zarr",
     },
     "13457227.zarr (s3)": {
-        "url": "s3://idr/zarr/v0.4/idr0101A/13457227.zarr",
-        "args": "--endpoint https://livingobjects.ebi.ac.uk/ --nosignrequest",
+        "url": (
+            "s3://livingobjects.ebi.ac.uk/"
+            "idr/zarr/v0.4/idr0101A/13457227.zarr?anonymous=true"
+        ),
     },
     "CMU-1.ome.zarr": {
         "url": (
@@ -58,8 +60,10 @@ SAMPLES: Dict[str, Dict[str, Any]] = {
     # TODO: Haven't got this sample working with zarr v2 yet.
     # See https://github.com/BioNGFF/omero-import-utils/pull/24
     # "CMU-1.ome.zarr (s3)": {
-    #     "url": "s3://gs-public-zarr-archiv§e/CMU-1.ome.zarr/0",
-    #     "args": "--nosignrequest",
+    #     "url": (
+    #         "s3://s3.us-east-1.amazonaws.com/"
+    #         "gs-public-zarr-archive/CMU-1.ome.zarr/0?anonymous=true"
+    #     ),
     #     "series_count": 1,
     # },
     "LacZ_ctrl.zarr": {
@@ -134,12 +138,6 @@ class TestImport(AbstractCLITest):
         else:
             # import via api
             kwargs = {}
-            if "args" in sample:
-                url_args = sample["args"].split(" ")
-                if url_args[0] == "--endpoint":
-                    kwargs["endpoint"] = url_args[1]
-                if "--nosignrequest" in url_args:
-                    kwargs["nosignrequest"] = True
             if "dataset_name" in sample:
                 kwargs["target_by_name"] = ds_name
             else:

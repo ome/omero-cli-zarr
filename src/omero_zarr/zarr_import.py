@@ -18,12 +18,14 @@
 # with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
-from typing import Any, Dict, List, Optional, Union
-from urllib.parse import urlsplit
+import json
+import warnings
+from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import omero
 import zarr
-from numpy import finfo, iinfo
+from numpy import dtype, finfo, iinfo
 from omero.gateway import BlitzGateway, ImageWrapper, PixelsWrapper
 from omero.model import ExternalInfoI, LengthI
 from omero.model.enums import (
@@ -48,8 +50,6 @@ from zarr.errors import ArrayNotFoundError, GroupNotFoundError
 
 from .import_xml import full_import
 
-AWS_DEFAULT_ENDPOINT = "s3.us-east-1.amazonaws.com"
-
 PIXELS_TYPE = {
     "int8": PixelsTypeint8,
     "int16": PixelsTypeint16,
@@ -68,6 +68,10 @@ PIXELS_TYPE = {
 
 UL = sorted(UnitsLength._enumerators.values())
 
+# zarr format (2 or 3) of the zarr being imported, set by determine_zarr_format()
+# and used for all open_group / open_array calls. None: auto-detect
+ZARR_FORMAT: Optional[int] = None
+
 
 def get_omexml_bytes(store: zarr.storage.StoreLike) -> Optional[bytes]:
     # Zarr v3 get() is async. Need to sync to get the bytes
@@ -78,25 +82,91 @@ def get_omexml_bytes(store: zarr.storage.StoreLike) -> Optional[bytes]:
     return result.to_bytes()
 
 
-def format_s3_uri(uri: str, endpoint: str) -> str:
+def get_s3_open_args(uri: str) -> Tuple[str, Dict[str, Any]]:
     """
-    Combine endpoint and uri
+    Split a s3://<endpoint>/<bucket>/<key>?<query> uri into the
+    s3://<bucket>/<key> uri and the storage_options needed to open it.
+    Supported query parameters: profile=<name> or anonymous=true
     """
     parsed_uri = urlsplit(uri)
-    url = f"{parsed_uri.netloc}"
-    if endpoint:
-        parsed_endpoint = urlsplit(endpoint)
-        endpoint = f"{parsed_endpoint.netloc}"
-    else:
-        endpoint = AWS_DEFAULT_ENDPOINT
-    return f"{parsed_uri.scheme}" + "://" + endpoint + "/" + url + f"{parsed_uri.path}"
+    bucket_key = parsed_uri.path.strip("/")
+    if not parsed_uri.netloc or not bucket_key:
+        raise Exception(
+            "S3 uri should be s3://<endpoint>/<bucket>/<key>. Uri specified is: " + uri
+        )
+    query = dict(parse_qsl(parsed_uri.query))
+    profile = query.get("profile")
+    anonymous = query.get("anonymous", "").lower() == "true"
+    if profile and anonymous:
+        raise Exception("profile and anonymous are mutually exclusive: " + uri)
+
+    storage_options: Dict[str, Any] = {
+        "client_kwargs": {"endpoint_url": f"https://{parsed_uri.netloc}"}
+    }
+    if profile:
+        storage_options["profile"] = profile
+    if anonymous:
+        storage_options["anon"] = True
+    return "s3://" + bucket_key, storage_options
+
+
+def get_uri_name(uri: str) -> str:
+    """
+    Get the name from the uri path to determine the image or plate name.
+    Everything from the last segment ending with ".zarr" (e.g. "Pos20.ome.zarr/0"),
+    otherwise the last segment. Query parameters are ignored.
+    """
+    # trailing "/" so that ".zarr/" matches ".zarr" at the end of the path too
+    path = urlsplit(uri).path.rstrip("/") + "/"
+    head, ext, tail = path.rpartition(".zarr/")
+    return (head.split("/")[-1] + ext + tail).rstrip("/")
+
+
+def determine_zarr_format(store: zarr.storage.StoreLike, **kwargs: Any) -> None:
+    """
+    Determine the zarr format of the root group, trying zarr_format 3, then 2,
+    and store it in ZARR_FORMAT (None if it can't be determined).
+    An explicit format only requests the metadata keys of that format, unlike
+    the auto-detection, which fails on S3 stores without ListBucket permission.
+    """
+    global ZARR_FORMAT
+    ZARR_FORMAT = None
+    for zarr_format in (3, 2):
+        try:
+            open_group(
+                store=store,
+                mode="r",
+                zarr_format=zarr_format,
+                use_consolidated=False,
+                **kwargs,
+            )
+            ZARR_FORMAT = zarr_format
+            break
+        except (OSError, GroupNotFoundError):
+            pass
+    print("Zarr format:", ZARR_FORMAT or "unknown")
+
+
+def zarr_format_args(group: bool = True) -> Dict[str, Any]:
+    """
+    open_group / open_array arguments for the determined ZARR_FORMAT.
+    For groups use_consolidated=False: a v2 group open would also
+    request .zmetadata, which is answered with 403 instead of 404 on S3
+    stores without ListBucket permission.
+    """
+    if ZARR_FORMAT is None:
+        return {}
+    args: Dict[str, Any] = {"zarr_format": ZARR_FORMAT}
+    if group:
+        args["use_consolidated"] = False
+    return args
 
 
 def load_attrs(store: zarr.storage.StoreLike, path: Optional[str] = None) -> dict:
     """
     Load the attrs from the root group or path subgroup
     """
-    root = open_group(store=store, mode="r", path=path)
+    root = open_group(store=store, mode="r", path=path, **zarr_format_args())
     attrs = root.attrs.asdict()
     if "ome" in attrs:
         attrs = attrs["ome"]
@@ -113,10 +183,29 @@ def parse_image_metadata(
     array_path = multiscale_attrs["datasets"][0]["path"]
     if image_path is not None:
         array_path = image_path.rstrip("/") + "/" + array_path
-    # load .zarray from path to know the dimension
-    array_data = open_array(store=store, mode="r", path=array_path)
+    if ZARR_FORMAT == 2:
+        # open_array() also reads .zattrs for the array's attributes. On S3
+        # stores without ListBucket permission, a missing .zattrs is answered
+        # with 403 instead of 404 and open_array() fails;
+        # request .zarray directly instead.
+        rsp = store.get(f"{array_path}/.zarray", prototype=default_buffer_prototype())
+        result = sync(rsp)
+        if result is None:
+            raise ArrayNotFoundError(store, array_path)
+        zarray = json.loads(result.to_bytes())
+        shape = tuple(zarray["shape"])
+        pixels_type = dtype(zarray["dtype"]).name
+    else:
+        array_data = open_array(
+            store=store,
+            mode="r",
+            path=array_path,
+            **zarr_format_args(group=False),
+        )
+        shape = array_data.shape
+        pixels_type = array_data.dtype.name
+
     sizes = {}
-    shape = array_data.shape
     axes = multiscale_attrs.get("axes")
     # Need to check the older version
     if axes:
@@ -138,7 +227,6 @@ def parse_image_metadata(
             }
             break
 
-    pixels_type = array_data.dtype.name
     return sizes, pixels_type, pixel_size
 
 
@@ -392,7 +480,7 @@ def import_image(
     elif "name" in img_attrs:
         image_name = img_attrs["name"]
     else:
-        image_name = kwargs.get("uri", "").rstrip("/").split("/")[-1]
+        image_name = get_uri_name(kwargs.get("uri", ""))
         if image_path is not None:
             image_name = f"{image_name} [{image_path}]"
     image, rnd_def = create_image(
@@ -455,7 +543,7 @@ def import_plate(
     if object_name is None:
         object_name = plate_attrs.get("name", None)
     if object_name is None:
-        object_name = kwargs["uri"].rstrip("/").split("/")[-1].split(".")[0]
+        object_name = get_uri_name(kwargs["uri"]).split(".")[0]
 
     update_service = conn.getUpdateService()
     families = load_families(conn)
@@ -559,32 +647,13 @@ def set_external_info(
     setattr(extinfo, "entityId", rlong(3))
     setattr(extinfo, "entityType", rstring("com.glencoesoftware.ngff:multiscales"))
 
-    uri = kwargs.get("uri", "")
-    endpoint = kwargs.get("endpoint", "")
-    nosignrequest = kwargs.get("nosignrequest", False)
-    parseuri = kwargs.get("parseuri", False)
-
+    # image_path follows the .zarr path directly, query parameters at the end
+    parsed_uri = urlsplit(kwargs.get("uri", ""))
+    path = parsed_uri.path.rstrip("/")
     if image_path is not None:
-        uri = uri.rstrip("/") + "/" + image_path
-
+        path = path + "/" + image_path
     # omero-zarr-pixel-buffer s3 - need to remove potential trailing slash
-    uri = uri.rstrip("/")
-
-    if parseuri:
-        parsed_uri = urlsplit(uri)
-        scheme = f"{parsed_uri.scheme}"
-        if "http" in scheme:
-            endpoint = "https://" + f"{parsed_uri.netloc}"
-            nosignrequest = True
-            path = f"{parsed_uri.path}"
-            if path.startswith("/"):
-                path = path[1:]
-            uri = "s3://" + path
-
-        if not uri.startswith("/"):
-            uri = format_s3_uri(uri, endpoint)
-        if nosignrequest:
-            uri = uri + "?anonymous=true"
+    uri = urlunsplit(parsed_uri._replace(path=path.rstrip("/")))
 
     setattr(extinfo, "lsid", rstring(uri))
     print("lsid:", uri)
@@ -604,18 +673,6 @@ def validate_uri(uri: str) -> str:
     if path.endswith("/"):
         return uri
     return uri + "/"
-
-
-def validate_endpoint(endpoint: Optional[str]) -> None:
-    """
-    Check that the protocol is valid
-    """
-    if endpoint is None or not endpoint:
-        return
-    parsed_endpoint = urlsplit(endpoint)
-    scheme = f"{parsed_endpoint.scheme}"
-    if "https" not in scheme:
-        raise Exception("Protocol should be https. Protocol specified is: " + scheme)
 
 
 def link_to_target(
@@ -663,35 +720,69 @@ def link_to_target(
         print("Linked to Dataset", target.getId())
 
 
+def apply_deprecated_uri_args(uri: str, kwargs: dict) -> str:
+    """
+    Deprecated, will be removed: rewrite the uri with the endpoint,
+    nosignrequest and parseuri arguments. endpoint is put in front of the
+    bucket of a s3://<bucket>/<key> uri (or replaces the host of a http(s)
+    uri), parseuri replaces http(s):// with s3:// and nosignrequest adds
+    anonymous=true
+    """
+    endpoint = kwargs.get("endpoint")
+    nosignrequest = kwargs.get("nosignrequest", False)
+    parseuri = kwargs.get("parseuri", False)
+    if not (endpoint or nosignrequest or parseuri):
+        return uri
+    warnings.warn(
+        "endpoint, nosignrequest and parseuri are deprecated and will be removed. "
+        "Use a s3://<endpoint>/<bucket>/<key>?anonymous=true uri instead.",
+        FutureWarning,
+        stacklevel=3,
+    )
+    parsed_uri = urlsplit(uri)
+    if endpoint:
+        endpoint = str(endpoint)
+        if "//" not in endpoint:
+            endpoint = "//" + endpoint
+        netloc = urlsplit(endpoint).netloc
+        if parsed_uri.scheme == "s3":
+            # s3://<bucket>/<key> -> s3://<endpoint>/<bucket>/<key>
+            path = "/" + parsed_uri.netloc + parsed_uri.path
+            parsed_uri = parsed_uri._replace(netloc=netloc, path=path)
+        else:
+            parsed_uri = parsed_uri._replace(netloc=netloc)
+    if parseuri and parsed_uri.scheme in ("http", "https"):
+        parsed_uri = parsed_uri._replace(scheme="s3")
+    if nosignrequest and "anonymous=true" not in parsed_uri.query:
+        query = "&".join(filter(None, [parsed_uri.query, "anonymous=true"]))
+        parsed_uri = parsed_uri._replace(query=query)
+    return urlunsplit(parsed_uri)
+
+
 def import_zarr(
     conn: BlitzGateway, uri: str, **kwargs: Any
 ) -> List[Union[omero.model.PlateI, omero.model.ImageI]]:
     # All connection params are in kwargs so they can be easily
     # passed through to e.g. set_external_info
     kwargs = kwargs.copy()  # avoid modifying caller's dict
+    uri = apply_deprecated_uri_args(uri, kwargs)
     kwargs["uri"] = uri
 
-    endpoint = kwargs.get("endpoint")
-    if endpoint is not None:
-        endpoint = str(endpoint)
-    nosignrequest = kwargs.get("nosignrequest", False)
-    validate_endpoint(endpoint)
     store = None
-    args = {}
 
     # Let zarr create the store based on the uri
-    if not uri.startswith("/"):
-        storage_options: Dict[str, Any] = {}
-        if nosignrequest:
-            storage_options["anon"] = True
-
-        if endpoint:
-            storage_options["client_kwargs"] = {"endpoint_url": endpoint}
-
-        if len(storage_options) > 0:
-            args["storage_options"] = storage_options
-
-    root_group = open_group(uri, mode="r", **args)
+    if urlsplit(uri).scheme == "s3":
+        s3_uri, storage_options = get_s3_open_args(uri)
+        determine_zarr_format(s3_uri, storage_options=storage_options)
+        root_group = open_group(
+            s3_uri,
+            mode="r",
+            storage_options=storage_options,
+            **zarr_format_args(),
+        )
+    else:
+        determine_zarr_format(uri)
+        root_group = open_group(uri, mode="r", **zarr_format_args())
     store = root_group.store
 
     zattrs = load_attrs(store)
@@ -702,7 +793,7 @@ def import_zarr(
     else:
         if zattrs.get("bioformats2raw.layout") == 3:
             print("Importing: bioformats2raw.layout")
-            zarr_name = kwargs.get("uri", "").rstrip("/").split("/")[-1]
+            zarr_name = get_uri_name(kwargs.get("uri", ""))
             if kwargs.get("name"):
                 zarr_name = kwargs.get("name")
             # try to load OME/METADATA.ome.xml
@@ -745,7 +836,8 @@ def import_zarr(
                             conn, store, kwargs, None, image_path=str(series)
                         )
                         objs.append(obj)
-                    except (ArrayNotFoundError, GroupNotFoundError):
+                    except (ArrayNotFoundError, GroupNotFoundError, PermissionError):
+                        # PermissionError: on S3 stores without ListBucket
                         # FIXME: FileNotFoundError (zarr v3) or
                         # zarr.errors.PathNotFoundError (zarr v2)
                         series_exists = False
