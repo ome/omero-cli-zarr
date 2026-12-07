@@ -357,6 +357,31 @@ class ZarrControl(BaseControl):
         )
         import_cmd.add_argument("--name", type=str, help="The name of the image/plate")
         import_cmd.add_argument(
+            "--endpoint",
+            type=str,
+            help=(
+                "DEPRECATED, will be removed in a future release. Turns "
+                "s3://<bucket>/<key> into s3://<endpoint>/<bucket>/<key>. "
+                "Use s3://<endpoint>/<bucket>/<key> instead"
+            ),
+        )
+        import_cmd.add_argument(
+            "--nosignrequest",
+            action="store_true",
+            help=(
+                "DEPRECATED, will be removed in a future release. Adds "
+                "'?anonymous=true' to the uri. Add it to the uri instead"
+            ),
+        )
+        import_cmd.add_argument(
+            "--parseuri",
+            action="store_true",
+            help=(
+                "DEPRECATED, will be removed in a future release. Replaces "
+                "http(s):// with s3:// in the uri. Use a s3:// uri instead"
+            ),
+        )
+        import_cmd.add_argument(
             "--target",
             type=str,
             help=(
@@ -426,6 +451,9 @@ class ZarrControl(BaseControl):
         import_zarr(
             self.gateway,
             uri=args.uri,
+            endpoint=args.endpoint,
+            nosignrequest=args.nosignrequest,
+            parseuri=args.parseuri,
             name=args.name,
             target=args.target,
             target_by_name=args.target_by_name,
