@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 
 #
-# Copyright (C) 2025 University of Dundee & Open Microscopy Environment.
+# Copyright (C) 2025-2026 University of Dundee & Open Microscopy Environment.
 # All rights reserved.
 #
 # This program is free software; you can redistribute it and/or modify
@@ -48,6 +48,10 @@ SAMPLES: Dict[str, Dict[str, Any]] = {
     "13457227.zarr (s3)": {
         "url": "s3://idr/zarr/v0.4/idr0101A/13457227.zarr",
         "args": "--endpoint https://livingobjects.ebi.ac.uk/ --nosignrequest",
+    },
+    "13457227.zarr (parseuri)": {
+        "url": "https://livingobjects.ebi.ac.uk/idr/zarr/v0.4/idr0101A/13457227.zarr",
+        "args": "--parseuri",
     },
     "CMU-1.ome.zarr": {
         "url": (
@@ -136,10 +140,17 @@ class TestImport(AbstractCLITest):
             kwargs = {}
             if "args" in sample:
                 url_args = sample["args"].split(" ")
-                if url_args[0] == "--endpoint":
-                    kwargs["endpoint"] = url_args[1]
-                if "--nosignrequest" in url_args:
-                    kwargs["nosignrequest"] = True
+                for i, arg in enumerate(url_args):
+                    if arg == "--endpoint":
+                        kwargs["endpoint"] = url_args[i + 1]
+                    elif arg == "--profile":
+                        kwargs["profile"] = url_args[i + 1]
+                    elif arg == "--local-profile":
+                        kwargs["local_profile"] = url_args[i + 1]
+                    elif arg == "--nosignrequest":
+                        kwargs["nosignrequest"] = True
+                    elif arg == "--parseuri":
+                        kwargs["parseuri"] = True
             if "dataset_name" in sample:
                 kwargs["target_by_name"] = ds_name
             else:

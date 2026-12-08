@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 
-# Copyright (C) 2023 University of Dundee & Open Microscopy Environment.
+# Copyright (C) 2023-2026 University of Dundee & Open Microscopy Environment.
 # All rights reserved.
 #
 # This program is free software: you can redistribute it and/or modify
@@ -23,6 +23,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, List
 
+from botocore.exceptions import NoCredentialsError
 from omero.cli import CLI, BaseControl, Parser, ProxyStringType
 from omero.gateway import BlitzGateway, BlitzObjectWrapper
 from omero.model import ImageI, PlateI
@@ -346,20 +347,52 @@ class ZarrControl(BaseControl):
         import_cmd = sub.add_parser("import", help=IMPORT_HELP)
         import_cmd.set_defaults(func=self.import_cmd)
 
-        import_cmd.add_argument("uri")
         import_cmd.add_argument(
-            "--endpoint", type=str, help="Enter the URL endpoint if applicable"
+            "uri",
+            help=(
+                "The OME-Zarr to import: a local path, a http(s) URL or "
+                "s3://<bucket>/<key>"
+            ),
         )
-        import_cmd.add_argument("--name", type=str, help="The name of the image/plate")
         import_cmd.add_argument(
-            "--nosignrequest", action="store_true", help="Indicate to sign anonymously"
+            "--endpoint",
+            type=str,
+            help=(
+                "The https S3 endpoint URL for s3:// URIs. If omitted, the "
+                "endpoint_url of the (local) AWS profile is used"
+            ),
+        )
+        import_cmd.add_argument(
+            "--name", type=str, help="The name of the image/plate (optional)"
+        )
+        import_cmd.add_argument(
+            "--profile",
+            type=str,
+            help=(
+                "The AWS profile the OMERO server uses to access the S3 store, "
+                "written to the lsid"
+            ),
+        )
+        import_cmd.add_argument(
+            "--local-profile",
+            type=str,
+            dest="local_profile",
+            help=(
+                "The AWS profile used locally to read the metadata, "
+                "defaults to --profile"
+            ),
+        )
+        import_cmd.add_argument(
+            "--nosignrequest",
+            action="store_true",
+            help="Access the S3 store anonymously (s3:// URIs only)",
         )
         import_cmd.add_argument(
             "--parseuri",
             action="store_true",
             help=(
-                "Try to parse the URI to extract endpoint, bucket and path "
-                "in order to create a S3 URI (e.g. from an HTTP URI), needed for "
+                "For http(s) URIs only: convert the URI to "
+                "s3://host/path?anonymous=true, needed for "
                 "omero-zarr-pixel-buffer versions < 0.7 which didn't support http "
                 "(default: Just use the URI as-is)"
             ),
@@ -431,17 +464,31 @@ class ZarrControl(BaseControl):
     @gateway_required
     def import_cmd(self, args: argparse.Namespace) -> None:
         """Import a zarr file as an Image in OMERO."""
-        import_zarr(
-            self.gateway,
-            uri=args.uri,
-            endpoint=args.endpoint,
-            nosignrequest=args.nosignrequest,
-            parseuri=args.parseuri,
-            name=args.name,
-            target=args.target,
-            target_by_name=args.target_by_name,
-            wait=args.wait,
-        )
+        try:
+            import_zarr(
+                self.gateway,
+                uri=args.uri,
+                endpoint=args.endpoint,
+                profile=args.profile,
+                local_profile=args.local_profile,
+                nosignrequest=args.nosignrequest,
+                parseuri=args.parseuri,
+                name=args.name,
+                target=args.target,
+                target_by_name=args.target_by_name,
+                wait=args.wait,
+            )
+        except ValueError as e:
+            self.ctx.die(111, str(e))
+        except NoCredentialsError:
+            profile = args.local_profile or args.profile
+            self.ctx.die(
+                112,
+                f"Unable to locate AWS credentials for profile '{profile}'. "
+                "Check that it has aws_access_key_id and aws_secret_access_key "
+                "set, or use --local-profile to read the metadata with a "
+                "different profile",
+            )
 
     def _lookup(
         self, gateway: BlitzGateway, otype: str, oid: int
