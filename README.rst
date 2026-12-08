@@ -99,16 +99,6 @@ Examples::
     $ omero zarr import --target 123 s3://idr/zarr/v0.4/idr0062A/6001240.zarr \
         --endpoint https://livingobjects.ebi.ac.uk --nosignrequest
 
-    # Import via S3 with a specific profile
-    $ omero zarr import --target 123 --endpoint "https://tiagolubiana.s3.hf.co" \
-        --profile hfdemo "s3://sample-private-ngff-dataset/6001240_labels.zarr"
-
-hfdemo profile::
-
-    [hfdemo]
-    aws_access_key_id = HFAK1E60mmwcL84SKWRc68ny1mPcxe3
-    aws_secret_access_key = f9cd5509ce593388e31bd0d88442348cf41b2235ca24e9d4ce278c854e5497ba
-
 
 Export Images and Plates
 ^^^^^^^^^^^^^^^^^^^^^^^^
