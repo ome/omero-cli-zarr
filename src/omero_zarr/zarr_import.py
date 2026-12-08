@@ -150,7 +150,7 @@ def resolve_uri(
                     f"--endpoint is required (no endpoint_url found in AWS "
                     f"profile '{lookup_profile}')"
                 )
-            print(f"Using endpoint {endpoint} " f"from AWS profile '{lookup_profile}'")
+            print(f"Using endpoint {endpoint} from AWS profile '{lookup_profile}'")
         if "://" not in endpoint:
             endpoint = "https://" + endpoint
         parsed_endpoint = urlsplit(endpoint)

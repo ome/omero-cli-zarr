@@ -238,7 +238,7 @@ def test_resolve_uri_endpoint_from_profile(
     assert lsid_base == "s3://e.example.com/bucket/p.zarr"
     assert lsid_query == "profile=P"
     assert (
-        "INFO: Using endpoint https://e.example.com from AWS profile 'P'"
+        "Using endpoint https://e.example.com from AWS profile 'P'"
         in capsys.readouterr().out
     )
 
