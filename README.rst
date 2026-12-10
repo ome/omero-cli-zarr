@@ -13,13 +13,12 @@ Images and ROIs from OME-Zarr format into OMERO and vice versa.
 Import
 ------
 
-NB: This feature currently works only with OME-Zarr files hosted
-on public object stores OR a local filesystem accessible to the OMERO server.
+NB: This feature only works with an OMERO.server that has
+`omero-zarr-pixel-buffer <https://github.com/glencoesoftware/omero-zarr-pixel-buffer>`_ installed;
+and ome.zarrs with NGFF version 0.4 or later.
 
 The import process is similar to an "in-place" import; It does not move the
-data into OMERO. Instead the data is accessed via the
-`omero-zarr-pixel-buffer <https://github.com/glencoesoftware/omero-zarr-pixel-buffer>`_,
-which must be installed on the OMERO server.
+data into OMERO. Instead the data is accessed via the omero-zarr-pixel-buffer.
 
 Images are created in OMERO and the link to the OME-Zarr data is stored in
 the `ExternalInfo` of the Image. Images are created in one of two ways:
@@ -60,18 +59,45 @@ Export is supported using 2 alternative methods:
 Usage
 -------
 
-Import OME-Zarr files
-^^^^^^^^^^^^^^^^^^^^^
-
 To import a public OME-Zarr data into OMERO, use the `import` command::
 
-    $ omero zarr import https://example.com/path/to/file.ome.zarr
-
     # Use --target DATASET_ID to import into a Dataset
-    $ omero zarr import https://example.com/path/to/file.ome.zarr --target 1234
+    $ omero zarr import --target 123 https://example.com/path/to/file.ome.zarr
 
     # Or import local data which must be accessible to the OMERO server
-    $ omero zarr import /path/to/file.ome.zarr
+    $ omero zarr import --target 123 /path/to/file.ome.zarr
+
+To import OME-Zarr data from an S3 store, use a ``s3://bucket/key`` URI
+together with either ``--profile`` (the AWS profile the
+OMERO server uses) or ``--nosignrequest`` for anonymous access, and the
+``--endpoint`` (https) of the S3 store. ``--endpoint`` can be omitted if the
+(local) AWS profile has an ``endpoint_url``::
+
+    $ omero zarr import --target 123 s3://bucket/path/to/file.ome.zarr \
+        --endpoint https://s3.example.com --profile myprofile
+
+    # Use a different AWS profile locally to read the metadata
+    $ omero zarr import --target 123 s3://bucket/path/to/file.ome.zarr \
+        --endpoint https://s3.example.com --profile myprofile \
+        --local-profile mylocalprofile
+
+    # Anonymous access
+    $ omero zarr import --target 123 s3://bucket/path/to/file.ome.zarr \
+        --endpoint https://s3.example.com --nosignrequest
+
+For omero-zarr-pixel-buffer versions < 0.7 which didn't support http(s),
+``--parseuri`` converts a http(s) URI to an anonymous s3 URI::
+
+    $ omero zarr import --target 123 https://example.com/path/to/file.ome.zarr --parseuri
+
+Examples::
+
+    # Image via https
+    $ omero zarr import --target 123 https://livingobjects.ebi.ac.uk/idr/zarr/v0.4/idr0062A/6001240.zarr
+
+    # Same Image via S3, anonymous access
+    $ omero zarr import --target 123 s3://idr/zarr/v0.4/idr0062A/6001240.zarr \
+        --endpoint https://livingobjects.ebi.ac.uk --nosignrequest
 
 
 Export Images and Plates
@@ -174,4 +200,4 @@ licensed under the terms of the GNU General Public License (GPL) v2 or later.
 Copyright
 ---------
 
-2020-2023, The Open Microscopy Environment
+2020-2026, The Open Microscopy Environment
