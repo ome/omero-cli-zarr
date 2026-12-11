@@ -754,6 +754,7 @@ def apply_deprecated_uri_args(uri: str, kwargs: dict) -> str:
     anonymous=true
     """
     import warnings
+
     endpoint = kwargs.get("endpoint")
     nosignrequest = kwargs.get("nosignrequest", False)
     parseuri = kwargs.get("parseuri", False)
