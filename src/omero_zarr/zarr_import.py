@@ -18,13 +18,12 @@
 # with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
-import json
 from typing import Any, Dict, List, Optional, Tuple, Union
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import omero
 import zarr
-from numpy import dtype, finfo, iinfo
+from numpy import finfo, iinfo
 from ome_zarr import OMEZarrMultiscale
 from omero.gateway import BlitzGateway, ImageWrapper, PixelsWrapper
 from omero.model import ExternalInfoI, LengthI
@@ -754,6 +753,7 @@ def apply_deprecated_uri_args(uri: str, kwargs: dict) -> str:
     uri), parseuri replaces http(s):// with s3:// and nosignrequest adds
     anonymous=true
     """
+    import warnings
     endpoint = kwargs.get("endpoint")
     nosignrequest = kwargs.get("nosignrequest", False)
     parseuri = kwargs.get("parseuri", False)
