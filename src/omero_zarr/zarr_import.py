@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 
 #
-# Copyright (C) 2025 University of Dundee & Open Microscopy Environment.
+# Copyright (C) 2025-2026 University of Dundee & Open Microscopy Environment.
 # All rights reserved.
 #
 # This program is free software; you can redistribute it and/or modify
@@ -19,9 +19,8 @@
 # 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 import json
-import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from ome_zarr import OMEZarrMultiscale
 import omero
@@ -83,44 +82,118 @@ def get_omexml_bytes(store: zarr.storage.StoreLike) -> Optional[bytes]:
     return result.to_bytes()
 
 
-def get_s3_open_args(uri: str) -> Tuple[str, Dict[str, Any]]:
-    """
-    Split a s3://<endpoint>/<bucket>/<key>?<query> uri into the
-    s3://<bucket>/<key> uri and the storage_options needed to open it.
-    Supported query parameters: profile=<name> or anonymous=true
-    """
-    parsed_uri = urlsplit(uri)
-    bucket_key = parsed_uri.path.strip("/")
-    if not parsed_uri.netloc or not bucket_key:
-        raise Exception(
-            "S3 uri should be s3://<endpoint>/<bucket>/<key>. Uri specified is: " + uri
-        )
-    query = dict(parse_qsl(parsed_uri.query))
-    profile = query.get("profile")
-    anonymous = query.get("anonymous", "").lower() == "true"
-    if profile and anonymous:
-        raise Exception("profile and anonymous are mutually exclusive: " + uri)
-
-    storage_options: Dict[str, Any] = {
-        "client_kwargs": {"endpoint_url": f"https://{parsed_uri.netloc}"}
-    }
-    if profile:
-        storage_options["profile"] = profile
-    if anonymous:
-        storage_options["anon"] = True
-    return "s3://" + bucket_key, storage_options
-
-
 def get_uri_name(uri: str) -> str:
     """
     Get the name from the uri path to determine the image or plate name.
-    Everything from the last segment ending with ".zarr" (e.g. "Pos20.ome.zarr/0"),
-    otherwise the last segment. Query parameters are ignored.
+    Everything from the last segment ending with ".zarr" (e.g. "Pos20.ome.zarr/0").
+    Query parameters are ignored.
     """
     # trailing "/" so that ".zarr/" matches ".zarr" at the end of the path too
     path = urlsplit(uri).path.rstrip("/") + "/"
     head, ext, tail = path.rpartition(".zarr/")
     return (head.split("/")[-1] + ext + tail).rstrip("/")
+
+
+def get_profile_endpoint(profile: str) -> Optional[str]:
+    """Get the endpoint_url of a local AWS profile (None if not set)"""
+    import botocore.session
+    from botocore.exceptions import ProfileNotFound
+
+    try:
+        return (
+            botocore.session.Session(profile=profile)
+            .get_scoped_config()
+            .get("endpoint_url")
+        )
+    except ProfileNotFound:
+        raise ValueError(f"AWS profile '{profile}' not found")
+
+
+def resolve_uri(
+    uri: str,
+    endpoint: Optional[str] = None,
+    profile: Optional[str] = None,
+    local_profile: Optional[str] = None,
+    nosignrequest: bool = False,
+    parseuri: bool = False,
+) -> Tuple[str, Dict[str, Any], str, str]:
+    """
+    Resolve the input uri and options to (open_uri, storage_options,
+    lsid_base, lsid_query): open_uri and storage_options are used to read the
+    metadata locally, lsid_base and lsid_query make up the ExternalInfo lsid.
+    """
+    parsed_uri = urlsplit(uri)
+    scheme = parsed_uri.scheme
+
+    if scheme == "s3":
+        if parseuri:
+            raise ValueError("--parseuri cannot be used with an s3 URI")
+        if bool(profile) == bool(nosignrequest):
+            raise ValueError(
+                "Exactly one of --profile or --nosignrequest is required "
+                "for an s3 URI"
+            )
+        if local_profile and not profile:
+            raise ValueError("--local-profile requires --profile")
+        if not parsed_uri.netloc or not parsed_uri.path.strip("/") or parsed_uri.query:
+            raise ValueError(
+                "s3 URI must be s3://<bucket>/<key>. URI specified is: " + uri
+            )
+        if not endpoint:
+            if nosignrequest:
+                raise ValueError(
+                    "--endpoint is required for an s3 URI with --nosignrequest"
+                )
+            lookup_profile = local_profile or profile
+            endpoint = get_profile_endpoint(lookup_profile)
+            if not endpoint:
+                raise ValueError(
+                    f"--endpoint is required (no endpoint_url found in AWS "
+                    f"profile '{lookup_profile}')"
+                )
+            print(f"Using endpoint {endpoint} from AWS profile '{lookup_profile}'")
+        if "://" not in endpoint:
+            endpoint = "https://" + endpoint
+        parsed_endpoint = urlsplit(endpoint)
+        if parsed_endpoint.scheme != "https":
+            raise ValueError(
+                "endpoint must be https (omero-zarr-pixel-buffer always "
+                "connects via https). Endpoint specified is: " + endpoint
+            )
+        open_uri = f"s3://{parsed_uri.netloc}{parsed_uri.path}"
+        storage_options: Dict[str, Any] = {"client_kwargs": {"endpoint_url": endpoint}}
+        if nosignrequest:
+            storage_options["anon"] = True
+            lsid_query = "anonymous=true"
+        else:
+            storage_options["profile"] = local_profile or profile
+            lsid_query = f"profile={profile}"
+        lsid_base = (
+            f"s3://{parsed_endpoint.netloc}/{parsed_uri.netloc}{parsed_uri.path}"
+        )
+        return open_uri, storage_options, lsid_base, lsid_query
+
+    if scheme in ("http", "https"):
+        if endpoint:
+            raise ValueError("--endpoint cannot be used with a http(s) URI")
+        if profile:
+            raise ValueError("--profile cannot be used with a http(s) URI")
+        if local_profile:
+            raise ValueError("--local-profile cannot be used with a http(s) URI")
+        if nosignrequest:
+            raise ValueError("--nosignrequest cannot be used with a http(s) URI")
+        if parseuri:
+            lsid_base = f"s3://{parsed_uri.netloc}{parsed_uri.path}"
+            return uri, {}, lsid_base, "anonymous=true"
+        return uri, {}, uri, ""
+
+    # local path
+    if endpoint or profile or local_profile or nosignrequest or parseuri:
+        raise ValueError(
+            "--endpoint, --profile, --local-profile, --nosignrequest and "
+            "--parseuri cannot be used with a local path"
+        )
+    return uri, {}, uri, ""
 
 
 def determine_zarr_format(store: zarr.storage.StoreLike, **kwargs: Any) -> None:
@@ -614,32 +687,18 @@ def set_external_info(
     setattr(extinfo, "entityId", rlong(3))
     setattr(extinfo, "entityType", rstring("com.glencoesoftware.ngff:multiscales"))
 
-    # image_path follows the .zarr path directly, query parameters at the end
-    parsed_uri = urlsplit(kwargs.get("uri", ""))
-    path = parsed_uri.path.rstrip("/")
-    if image_path is not None:
-        path = path + "/" + image_path
+    lsid = kwargs.get("lsid_base", kwargs.get("uri", "")).rstrip("/")
+    if image_path:
+        lsid = lsid + "/" + image_path
     # omero-zarr-pixel-buffer s3 - need to remove potential trailing slash
-    uri = urlunsplit(parsed_uri._replace(path=path.rstrip("/")))
+    lsid = lsid.rstrip("/")
+    lsid_query = kwargs.get("lsid_query", "")
+    if lsid_query:
+        lsid = lsid + "?" + lsid_query
 
-    setattr(extinfo, "lsid", rstring(uri))
-    print("lsid:", uri)
+    setattr(extinfo, "lsid", rstring(lsid))
+    print("lsid:", lsid)
     image.details.externalInfo = extinfo
-
-
-def validate_uri(uri: str) -> str:
-    """
-    Check that the protocol is valid and the URI ends with "/"
-    """
-    parsed_uri = urlsplit(uri)
-    scheme = f"{parsed_uri.scheme}"
-    if "s3" not in scheme:
-        raise Exception("Protocol should be s3. Protocol specified is: " + scheme)
-    # Check if ends with / otherwise add one
-    path = f"{parsed_uri.path}"
-    if path.endswith("/"):
-        return uri
-    return uri + "/"
 
 
 def link_to_target(
@@ -735,21 +794,21 @@ def import_zarr(
     uri = apply_deprecated_uri_args(uri, kwargs)
     kwargs["uri"] = uri
 
-    store = None
+    open_uri, storage_options, lsid_base, lsid_query = resolve_uri(
+        uri,
+        kwargs.get("endpoint"),
+        kwargs.get("profile"),
+        kwargs.get("local_profile"),
+        kwargs.get("nosignrequest", False),
+        kwargs.get("parseuri", False),
+    )
+    kwargs["lsid_base"] = lsid_base
+    kwargs["lsid_query"] = lsid_query
+    open_args = {"storage_options": storage_options} if storage_options else {}
 
     # Let zarr create the store based on the uri
-    if urlsplit(uri).scheme == "s3":
-        s3_uri, storage_options = get_s3_open_args(uri)
-        determine_zarr_format(s3_uri, storage_options=storage_options)
-        root_group = open_group(
-            s3_uri,
-            mode="r",
-            storage_options=storage_options,
-            **zarr_format_args(),
-        )
-    else:
-        determine_zarr_format(uri)
-        root_group = open_group(uri, mode="r", **zarr_format_args())
+    determine_zarr_format(open_uri, **open_args)
+    root_group = open_group(open_uri, mode="r", **open_args, **zarr_format_args())
     store = root_group.store
 
     zattrs = load_attrs(store)
