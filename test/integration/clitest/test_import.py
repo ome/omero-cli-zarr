@@ -221,4 +221,3 @@ class TestImport(AbstractCLITest):
             if "Created Image" in line or "Imported Image" in line:
                 image_id = int(line.split(" ")[-1])
                 image_ids.append(image_id)
-

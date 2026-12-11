@@ -22,10 +22,10 @@ import json
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
-from ome_zarr import OMEZarrMultiscale
 import omero
 import zarr
 from numpy import dtype, finfo, iinfo
+from ome_zarr import OMEZarrMultiscale
 from omero.gateway import BlitzGateway, ImageWrapper, PixelsWrapper
 from omero.model import ExternalInfoI, LengthI
 from omero.model.enums import (
@@ -832,10 +832,10 @@ def import_zarr(
                     # NB: order of pixels MUST match the series 0, 1, 2...
                     image = conn.getObject("Image", p.image.id.val)
                     image_path = str(series)
-                    
+
                     # Open the Zarr group corresponding to the current image series
                     group = zarr.open_group(store=store, mode="r", path=image_path)
-                    img_ms =  OMEZarrMultiscale.from_ome_zarr(group)
+                    img_ms = OMEZarrMultiscale.from_ome_zarr(group)
 
                     apply_image_metadata(conn, image, img_ms, kwargs, image_path)
                     # default name is METADATA.ome.xml [series], based on clientPath?
