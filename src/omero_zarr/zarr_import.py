@@ -18,13 +18,13 @@
 # with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
-import json
 from typing import Any, Dict, List, Optional, Tuple, Union
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import omero
 import zarr
-from numpy import dtype, finfo, iinfo
+from numpy import finfo, iinfo
+from ome_zarr import OMEZarrMultiscale
 from omero.gateway import BlitzGateway, ImageWrapper, PixelsWrapper
 from omero.model import ExternalInfoI, LengthI
 from omero.model.enums import (
@@ -40,7 +40,7 @@ from omero.model.enums import (
     UnitsLength,
 )
 from omero.rtypes import rbool, rdouble, rint, rlong, rstring, rtime
-from zarr.api.synchronous import open_array, open_group
+from zarr.api.synchronous import open_group
 
 # TODO: support Zarr v3 - imports for get_omexml_bytes()
 from zarr.core.buffer import default_buffer_prototype
@@ -246,63 +246,6 @@ def load_attrs(store: zarr.storage.StoreLike, path: Optional[str] = None) -> dic
     return attrs
 
 
-def parse_image_metadata(
-    store: zarr.storage.StoreLike, img_attrs: dict, image_path: Optional[str] = None
-) -> tuple:
-    """
-    Parse the image metadata
-    """
-    multiscale_attrs = img_attrs["multiscales"][0]
-    array_path = multiscale_attrs["datasets"][0]["path"]
-    if image_path is not None:
-        array_path = image_path.rstrip("/") + "/" + array_path
-    if ZARR_FORMAT == 2:
-        # open_array() also reads .zattrs for the array's attributes. On S3
-        # stores without ListBucket permission, a missing .zattrs is answered
-        # with 403 instead of 404 and open_array() fails;
-        # request .zarray directly instead.
-        rsp = store.get(f"{array_path}/.zarray", prototype=default_buffer_prototype())
-        result = sync(rsp)
-        if result is None:
-            raise ArrayNotFoundError(store, array_path)
-        zarray = json.loads(result.to_bytes())
-        shape = tuple(zarray["shape"])
-        pixels_type = dtype(zarray["dtype"]).name
-    else:
-        array_data = open_array(
-            store=store,
-            mode="r",
-            path=array_path,
-            **zarr_format_args(group=False),
-        )
-        shape = array_data.shape
-        pixels_type = array_data.dtype.name
-
-    sizes = {}
-    axes = multiscale_attrs.get("axes")
-    # Need to check the older version
-    if axes:
-        for axis, size in zip(axes, shape):
-            if isinstance(axis, str):
-                sizes[axis] = size  # v0.3
-            else:
-                sizes[axis["name"]] = size
-
-    pixel_size = {}
-    transforms = multiscale_attrs["datasets"][0]["coordinateTransformations"]
-    for transform in transforms:
-        if transform["type"] == "scale":
-            scale = transform["scale"]
-            pixel_size = {
-                axis["name"]: (pixel_size, axis.get("unit", ""))
-                for axis, pixel_size in zip(axes, scale)
-                if axis["name"] in "xyz"
-            }
-            break
-
-    return sizes, pixels_type, pixel_size
-
-
 def get_unit_length(value: str) -> Optional[UnitsLength]:
     for unit in UL:
         if unit.name.lower() == value:
@@ -310,60 +253,98 @@ def get_unit_length(value: str) -> Optional[UnitsLength]:
     return None
 
 
-def create_length(value_unit: list) -> omero.model.LengthI:
-    if len(value_unit) > 1 and value_unit[1]:
-        try:
-            unit = get_unit_length(value_unit[1])
-            if unit is None:
-                return LengthI(value_unit[0], UnitsLength.PIXEL)
-            return LengthI(value_unit[0], unit)
-        except TypeError:
-            pass
-    return LengthI(value_unit[0], UnitsLength.PIXEL)
+def create_length(value: float, unit: Optional[str] = None) -> omero.model.LengthI:
+    if unit:
+        parsed = get_unit_length(unit)
+        if parsed is not None:
+            return LengthI(value, parsed)
+    return LengthI(value, UnitsLength.PIXEL)
 
 
-def set_pixel_size(pixels: PixelsWrapper, pixel_size: dict) -> None:
-    if "x" in pixel_size:
-        pixels.setPhysicalSizeX(create_length(pixel_size["x"]))
-    if "y" in pixel_size:
-        pixels.setPhysicalSizeY(create_length(pixel_size["y"]))
-    if "z" in pixel_size:
-        pixels.setPhysicalSizeZ(create_length(pixel_size["z"]))
+def set_pixel_size(pixels: PixelsWrapper, scale: dict, units: dict) -> None:
+    if "x" in scale:
+        pixels.setPhysicalSizeX(create_length(scale["x"], units.get("x")))
+    if "y" in scale:
+        pixels.setPhysicalSizeY(create_length(scale["y"], units.get("y")))
+    if "z" in scale:
+        pixels.setPhysicalSizeZ(create_length(scale["z"], units.get("z")))
+
+
+def apply_image_metadata(
+    conn: BlitzGateway,
+    image: ImageWrapper,
+    img_ms: OMEZarrMultiscale,
+    kwargs: dict,
+    image_path: Optional[str] = None,
+    families: Optional[list] = None,
+    models: Optional[list] = None,
+) -> None:
+    """
+    Apply rendering settings, pixel size and external info from an
+    OMEZarrMultiscale onto an already-existing OMERO Image.
+    """
+    img = img_ms.images[0]
+    rnd_def = set_rendering_settings(
+        conn, image.id, img_ms, img.data.dtype.name, families, models
+    )
+    if rnd_def is not None:
+        conn.getUpdateService().saveAndReturnObject(rnd_def)
+    set_pixel_size(image.getPrimaryPixels(), img.scale, img.axes_units or {})
+    set_external_info(image._obj, kwargs, image_path)
 
 
 def create_image(
     conn: BlitzGateway,
     store: zarr.storage.StoreLike,
-    image_attrs: dict,
     object_name: str,
     families: list,
     models: list,
     kwargs: dict,
     image_path: Optional[str] = None,
-) -> tuple:
+) -> omero.model.ImageI:
     """
     Create an Image/Pixels object
     """
+    group = zarr.open_group(store=store, mode="r", path=image_path)
+    img_ms = OMEZarrMultiscale.from_ome_zarr(group)
+    array = img_ms.images[0].data
+
+    omero_axes_types = ["time", "space", "channel"]
+
+    size_t: int = 1
+    size_c: int = 1
+    size_z: int = 1
+    size_y: int = 1
+    size_x: int = 1
+
+    for idx, ax in enumerate(img_ms.images[0].axes):
+        ax_type = img_ms.images[0].axes_types[ax]
+        ax_name = img_ms.images[0].axes[idx]
+        if ax_type not in omero_axes_types:
+            raise ValueError(f"Unexpected axis type: {ax_type}")
+        if ax_type == "time":
+            size_t = int(array.shape[idx])
+        if ax_type == "channel":
+            size_c = int(array.shape[idx])
+        if ax_type == "space":
+            if ax_name == "x":
+                size_x = int(array.shape[idx])
+            if ax_name == "y":
+                size_y = int(array.shape[idx])
+            if ax_name == "z":
+                size_z = int(array.shape[idx])
+
     query_service = conn.getQueryService()
     pixels_service = conn.getPixelsService()
-    sizes, pixels_type, pixel_size = parse_image_metadata(
-        store, image_attrs, image_path
-    )
-    size_t = sizes.get("t", 1)
-    size_z = sizes.get("z", 1)
-    size_x = sizes.get("x", 1)
-    size_y = sizes.get("y", 1)
-
-    channels = list(range(sizes.get("c", 1)))
     omero_pixels_type = query_service.findByQuery(
-        "from PixelsType as p where p.value='%s'" % PIXELS_TYPE[pixels_type], None
+        "from PixelsType as p where p.value='%s'" % PIXELS_TYPE[array.dtype.name], None
     )
     iid = pixels_service.createImage(
         size_x,
         size_y,
         size_z,
         size_t,
-        channels,
+        list(range(size_c)),
         omero_pixels_type,
         object_name,
         "",
@@ -371,20 +352,10 @@ def create_image(
     )
     iid = iid.getValue()
 
-    rnd_def = None
     image = conn.getObject("Image", iid)
-    # Set rendering settings and channel names if omero_attrs is provided
-    rnd_def = set_rendering_settings(
-        conn, image, image_attrs, pixels_type, families, models
-    )
+    apply_image_metadata(conn, image, img_ms, kwargs, image_path, families, models)
 
-    img_obj = image._obj
-
-    set_pixel_size(image.getPrimaryPixels(), pixel_size)
-
-    set_external_info(img_obj, kwargs, image_path)
-
-    return img_obj, rnd_def
+    return image._obj
 
 
 def hex_to_rgba(hex_color: str) -> list:
@@ -419,8 +390,8 @@ def set_channel_names(conn: BlitzGateway, iid: int, omero_attrs: dict) -> None:
 
 def set_rendering_settings(
     conn: BlitzGateway,
-    image: ImageWrapper,
-    image_attrs: dict,
+    iid: int,
+    img_ms: OMEZarrMultiscale,
     pixels_type: str,
     families: Optional[list] = None,
     models: Optional[list] = None,
@@ -428,16 +399,19 @@ def set_rendering_settings(
     """
     Extract the rendering settings and the channels information
     """
-    omero_info = image_attrs.get("omero", None)
-    if omero_info is None:
+    if hasattr(img_ms, "omero") and img_ms.omero is not None:
+        omero_info = img_ms.omero.model_dump()
+    else:
         return None
-    set_channel_names(conn, image.id, omero_info)
+
+    set_channel_names(conn, iid, omero_info)
 
     if families is None:
         families = load_families(conn)
     if models is None:
         models = load_models(conn)
 
+    image = conn.getObject("Image", iid)
     pixels_id = image.getPrimaryPixels().getId()
 
     if omero_info is None:
@@ -556,10 +530,9 @@ def import_image(
         image_name = get_uri_name(kwargs.get("uri", ""))
         if image_path is not None:
             image_name = f"{image_name} [{image_path}]"
-    image, rnd_def = create_image(
+    image = create_image(
         conn,
         store,
-        img_attrs,
         image_name,
         families,
         models,
@@ -567,8 +540,6 @@ def import_image(
         image_path=image_path,
     )
     update_service.saveAndReturnObject(image)
-    if rnd_def is not None:
-        update_service.saveAndReturnObject(rnd_def)
 
     print("Created Image", image.id.val)
     return image
@@ -654,7 +625,6 @@ def import_plate(
     well_count = len(plate_attrs["wells"])
     for well_index, well_attrs in enumerate(plate_attrs["wells"]):
         images_to_save = []
-        rnd_defs = []
         # read metadata
         row_index = well_attrs["rowIndex"]
         column_index = well_attrs["columnIndex"]
@@ -679,13 +649,11 @@ def import_plate(
             img_attrs = load_attrs(store, image_path)
             image_name = img_attrs.get("name", f"{well_path}/{sample_attrs['path']}")
 
-            image, rnd_def = create_image(
-                conn, store, img_attrs, image_name, families, models, kwargs, image_path
+            image = create_image(
+                conn, store, image_name, families, models, kwargs, image_path
             )
 
             images_to_save.append(image)
-            if rnd_def is not None:
-                rnd_defs.append(rnd_def)
             # Link well sample and plate acquisition
             ws = omero.model.WellSampleI()
             if "acquisition" in sample_attrs:
@@ -700,8 +668,6 @@ def import_plate(
         # Save each Well and Images as we go...
         update_service.saveObject(well)
         update_service.saveAndReturnArray(images_to_save)
-        if len(rnd_defs) > 0:
-            update_service.saveAndReturnIds(rnd_defs)
 
     print("Plate created with id:", plate.id.val)
     return plate
@@ -779,12 +745,54 @@ def link_to_target(
         print("Linked to Dataset", target.getId())
 
 
+def apply_deprecated_uri_args(uri: str, kwargs: dict) -> str:
+    """
+    Deprecated, will be removed: rewrite the uri with the endpoint,
+    nosignrequest and parseuri arguments. endpoint is put in front of the
+    bucket of a s3://<bucket>/<key> uri (or replaces the host of a http(s)
+    uri), parseuri replaces http(s):// with s3:// and nosignrequest adds
+    anonymous=true
+    """
+    import warnings
+
+    endpoint = kwargs.get("endpoint")
+    nosignrequest = kwargs.get("nosignrequest", False)
+    parseuri = kwargs.get("parseuri", False)
+    if not (endpoint or nosignrequest or parseuri):
+        return uri
+    warnings.warn(
+        "endpoint, nosignrequest and parseuri are deprecated and will be removed. "
+        "Use a s3://<endpoint>/<bucket>/<key>?anonymous=true uri instead.",
+        FutureWarning,
+        stacklevel=3,
+    )
+    parsed_uri = urlsplit(uri)
+    if endpoint:
+        endpoint = str(endpoint)
+        if "//" not in endpoint:
+            endpoint = "//" + endpoint
+        netloc = urlsplit(endpoint).netloc
+        if parsed_uri.scheme == "s3":
+            # s3://<bucket>/<key> -> s3://<endpoint>/<bucket>/<key>
+            path = "/" + parsed_uri.netloc + parsed_uri.path
+            parsed_uri = parsed_uri._replace(netloc=netloc, path=path)
+        else:
+            parsed_uri = parsed_uri._replace(netloc=netloc)
+    if parseuri and parsed_uri.scheme in ("http", "https"):
+        parsed_uri = parsed_uri._replace(scheme="s3")
+    if nosignrequest and "anonymous=true" not in parsed_uri.query:
+        query = "&".join(filter(None, [parsed_uri.query, "anonymous=true"]))
+        parsed_uri = parsed_uri._replace(query=query)
+    return urlunsplit(parsed_uri)
+
+
 def import_zarr(
     conn: BlitzGateway, uri: str, **kwargs: Any
 ) -> List[Union[omero.model.PlateI, omero.model.ImageI]]:
     # All connection params are in kwargs so they can be easily
     # passed through to e.g. set_external_info
     kwargs = kwargs.copy()  # avoid modifying caller's dict
+    uri = apply_deprecated_uri_args(uri, kwargs)
     kwargs["uri"] = uri
 
     open_uri, storage_options, lsid_base, lsid_query = resolve_uri(
@@ -825,19 +833,12 @@ def import_zarr(
                     # NB: order of pixels MUST match the series 0, 1, 2...
                     image = conn.getObject("Image", p.image.id.val)
                     image_path = str(series)
-                    image_attrs = load_attrs(store, image_path)
-                    # pixels_type is only used if we have *incomplete* `omero` metadata
-                    sizes, pixels_type, pixel_size = parse_image_metadata(
-                        store, image_attrs, image_path
-                    )
-                    rnd_def = set_rendering_settings(
-                        conn, image, image_attrs, pixels_type
-                    )
-                    if rnd_def is not None:
-                        conn.getUpdateService().saveAndReturnObject(rnd_def)
 
-                    set_pixel_size(image.getPrimaryPixels(), pixel_size)
-                    set_external_info(image._obj, kwargs, image_path=image_path)
+                    # Open the Zarr group corresponding to the current image series
+                    group = zarr.open_group(store=store, mode="r", path=image_path)
+                    img_ms = OMEZarrMultiscale.from_ome_zarr(group)
+
+                    apply_image_metadata(conn, image, img_ms, kwargs, image_path)
                     # default name is METADATA.ome.xml [series], based on clientPath?
                     new_name = image.name.replace("METADATA.ome.xml", zarr_name)
                     print("Imported Image:", image.id)

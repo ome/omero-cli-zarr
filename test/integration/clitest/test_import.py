@@ -46,8 +46,10 @@ SAMPLES: Dict[str, Dict[str, Any]] = {
         "url": "https://livingobjects.ebi.ac.uk/idr/zarr/v0.4/idr0101A/13457227.zarr",
     },
     "13457227.zarr (s3)": {
-        "url": "s3://idr/zarr/v0.4/idr0101A/13457227.zarr",
-        "args": "--endpoint https://livingobjects.ebi.ac.uk/ --nosignrequest",
+        "url": (
+            "s3://livingobjects.ebi.ac.uk/"
+            "idr/zarr/v0.4/idr0101A/13457227.zarr?anonymous=true"
+        ),
     },
     "13457227.zarr (parseuri)": {
         "url": "https://livingobjects.ebi.ac.uk/idr/zarr/v0.4/idr0101A/13457227.zarr",
@@ -62,8 +64,10 @@ SAMPLES: Dict[str, Dict[str, Any]] = {
     # TODO: Haven't got this sample working with zarr v2 yet.
     # See https://github.com/BioNGFF/omero-import-utils/pull/24
     # "CMU-1.ome.zarr (s3)": {
-    #     "url": "s3://gs-public-zarr-archiv§e/CMU-1.ome.zarr/0",
-    #     "args": "--nosignrequest",
+    #     "url": (
+    #         "s3://s3.us-east-1.amazonaws.com/"
+    #         "gs-public-zarr-archive/CMU-1.ome.zarr/0?anonymous=true"
+    #     ),
     #     "series_count": 1,
     # },
     "LacZ_ctrl.zarr": {
@@ -185,3 +189,35 @@ class TestImport(AbstractCLITest):
                     f"Image {img_id} sizeX {size_x} physSizeX {phys_size_x} != "
                     f"expected {exp_size_x}"
                 )
+
+    def test_06_image_import(self, capsys: pytest.CaptureFixture, tmpdir):
+        """
+        Create an 0.6 ome-zarr dataset for testing and importing
+        """
+        from ome_zarr.data import coins
+
+        zarr_path = tmpdir.join("tmp.ome.zarr")
+
+        image, label = coins()
+        image.labels = {label.name: label}
+        version = "0.6"
+        image.to_ome_zarr(
+            str(zarr_path),
+            version=version,
+            overwrite=True,
+        )
+
+        # Invoke the CLI to import the created ome-zarr dataset
+        cli_args = ["import", str(zarr_path)]
+        self.cli.invoke(
+            cli_args,
+            strict=True,
+        )
+        out, err = capsys.readouterr()
+        lines = out.split("\n")
+        print(lines)
+        image_ids = []
+        for line in lines:
+            if "Created Image" in line or "Imported Image" in line:
+                image_id = int(line.split(" ")[-1])
+                image_ids.append(image_id)
